@@ -53,8 +53,9 @@ def classify(line, use_ner):
         or (line.size<.55 and (p in ('ban','phim','truyen dai','truyn dai','tieu thuyet') or re.fullmatch(r'[\d\s]+',p) and len(p.replace(' ','') )>=5))): return 'PROMOTION',0
     # Quotes also occur in real short book titles; only treat prose-like quotes as reviews.
     if (line.text.lstrip().startswith(('"','“','«')) or line.text.rstrip().endswith(('"','”','»'))) and len(p.split()) >= 7 and line.box and line.size < .65: return 'REVIEW',0
-    if re.search(r'\b(nguoi dich|dich gia|hieu dinh|minh hoa)\b|\bdich$',p): return 'TRANSLATOR',0
-    if re.match(r'^tac gia\b',p): return 'AUTHOR',1
+    if re.search(r'\b(nguoi dich|dich gia|bien dich|hieu dinh|minh hoa)\b|\bdich$',p): return 'TRANSLATOR',0
+    if p == 'tac gia': return 'PROMOTION',0
+    if re.match(r'^tac gia\s+\w',p): return 'AUTHOR',1
     if re.match(r'^(chu bien|bien soan)\b',p): return 'CONTRIBUTOR',0
     # Collection/series captions alone are too ambiguous to name a book.
     # Keep them visible as uncertain labels, rather than silently treating them as titles.
@@ -118,17 +119,26 @@ def foreign_author_candidates(lines, labels):
     """Conservative layout-based fallback; not a name dictionary or NER."""
     prominent=[l for l in lines if l.box and labels[l.index][0]=='CANDIDATE' and l.size>=.65]
     for l in lines:
-        if not l.box or labels[l.index][0]!='CANDIDATE' or l.position>.30: continue
+        if not l.box or labels[l.index][0]!='CANDIDATE' or l.position>.65: continue
         # Restrict to short Latin names with original uppercase/title case and no digits.
         words=l.text.split()
         if not 2<=len(words)<=4 or not all(re.fullmatch(r"[A-Za-z]+(?:[-'][A-Za-z]+)?", w) and w[0].isupper() for w in words): continue
         if any(w.lower() in {'the','a','an','of','and','for','in','book','edition','new','york','times','best','seller','bestseller','by'} for w in words): continue
         x,y,r,z=l.box; h=z-y
         below=[q for q in prominent if q.box[1]>=z and q.size>=1.7*l.size and max(0,min(r,q.box[2])-max(x,q.box[0]))/min(r-x,q.box[2]-q.box[0])>=.5]
-        # A credited translator directly below a short line strongly supports author role.
         translator=any(q.box and labels[q.index][0]=='TRANSLATOR' and 0<=q.box[1]-z<=1.5*h for q in lines)
-        if below and translator:
+        if below and translator and l.position<=.30:
             labels[l.index]=('AUTHOR_CANDIDATE',.82)
+            continue
+        # A separate name-like heading just above a much larger title,
+        # with a translator credit along that title's lower edge.
+        for t in prominent:
+            X,Y,R,Z=t.box; H=Z-Y
+            overlap=max(0,min(r,R)-max(x,X))/min(r-x,R-X)
+            if H<2.5*h or not (-.35*h<=Y-z<=1.5*h) or overlap<.65: continue
+            if any(q.box and labels[q.index][0]=='TRANSLATOR' and Z-.35*H<=q.box[1]<=Z+.25*H and X<=q.box[0]<R for q in lines):
+                labels[l.index]=('AUTHOR_CANDIDATE',.82)
+                break
 
 
 def interleaved_rows(rows, i):
@@ -167,7 +177,7 @@ def compact_heading_candidates(lines, labels):
         if labels[heading.index][0] != 'CANDIDATE' or not heading.box:
             continue
         text = heading.text.strip()
-        if len(text.split()) != 1 or len(text) < 7 or not text.isalpha():
+        if len(text.replace(' ', '')) < 7 or not text.replace(' ', '').isalpha() or len(text.split()) > 4:
             continue
         split = split_camel_heading(text)
         camel = split != text and 2 <= len(split.split()) <= 4
@@ -216,7 +226,60 @@ def compact_heading_candidates(lines, labels):
     return evidence
 
 
-def _blocked_link(a, b, lines, labels):
+def split_author_heading(lines, labels):
+    """Two name-like rows immediately followed by a translator credit.
+
+    Evidence is positional, not a verified person identity. Require a separate
+    lower text block; avoid combining unrelated single-word title rows.
+    """
+    evidence = {}
+    for i in range(len(lines)-3):
+        a,b,c = lines[i:i+3]
+        if not all(q.box for q in (a,b,c)):
+            continue
+        if any(labels[q.index][0] != 'CANDIDATE' for q in (a,b)) or labels[c.index][0] != 'TRANSLATOR':
+            continue
+        if not all(re.fullmatch(r"[A-Z][a-z]{2,24}", q.text) for q in (a,b)):
+            continue
+        if not linked_rows([a],[b]):
+            continue
+        h=max(a.box[3]-a.box[1], b.box[3]-b.box[1])
+        if not (-.3*h <= c.box[1]-b.box[3] <= 1.5*h):
+            continue
+        if max(0,min(b.box[2],c.box[2])-max(b.box[0],c.box[0])) < .4*min(b.box[2]-b.box[0],c.box[2]-c.box[0]):
+            continue
+        lower=[q for q in lines[i+3:] if q.box and labels[q.index][0]=='CANDIDATE' and q.box[1]>c.box[3]+h]
+        if len(lower)<2:
+            continue
+        labels[a.index]=labels[b.index]=('AUTHOR_SUPPORT',.64)
+        evidence[a.index]={'text':a.text+' '+b.text,'raw':a.text+' '+b.text,'reason':'split_name_with_translator'}
+    return evidence
+
+
+def _stacked_link(a,b,used_rows):
+    """Allow a slightly larger gap in an established narrow vertical title."""
+    if len(used_rows)<2 or not all(len(row)==1 for row in (*used_rows,a,b)):
+        return False
+    A,B=row_box(a),row_box(b)
+    if not A or not B: return False
+    x,y,r,z=A; X,Y,R,Z=B
+    h,H=z-y,Z-Y
+    if any(len(q.text.split())>3 for row in (*used_rows,b) for q in row): return False
+    overlap=max(0,min(r,R)-max(x,X))/min(r-x,R-X)
+    return min(h,H)>=.60*max(h,H) and .0<=Y-z<=1.35*max(h,H) and overlap>=.50
+
+
+def _continuation_link(a,b):
+    A,B=row_box(a),row_box(b)
+    if not A or not B: return False
+    x,y,r,z=A; X,Y,R,Z=B; h=z-y; H=Z-Y
+    plain=strip_accents(' '.join(q.text for q in b))
+    if not re.match(r'^(cua|va|trong|tren|duoi|voi|qua|o)\s+\w',plain): return False
+    overlap=max(0,min(r,R)-max(x,X))/min(r-x,R-X)
+    return .20<=H/h<=1.15 and -.25*h<=Y-z<=.30*h and overlap>=.65 and R-X>=.30*(r-x)
+
+
+def _blocked_link(a, b, lines, labels, allow_translator=False):
     """Do not bridge across an excluded credit, review or branding row."""
     A, B = row_box(a), row_box(b)
     if not A or not B:
@@ -225,7 +288,7 @@ def _blocked_link(a, b, lines, labels):
     high = (B[1]+B[3])/2
     allowed = {'CANDIDATE', 'FRAGMENT_CANDIDATE'}
     for line in lines:
-        if not line.box or labels[line.index][0] in allowed:
+        if not line.box or labels[line.index][0] in allowed or (allow_translator and labels[line.index][0]=='TRANSLATOR'):
             continue
         x,y,r,z = line.box
         cy = (y+z)/2
@@ -241,7 +304,8 @@ def extract_metadata(results, min_score=.6, image_size=None, use_ner=False):
     labels = {line.index: classify(line, use_ner) for line in lines}
     review_blocks(lines, labels)
     foreign_author_candidates(lines, labels)
-    heading_evidence = compact_heading_candidates(lines, labels)
+    heading_evidence = split_author_heading(lines, labels)
+    heading_evidence.update(compact_heading_candidates(lines, labels))
     usable = [line for line in lines if labels[line.index][0] in
               ('CANDIDATE', 'FRAGMENT_CANDIDATE', 'AUTHOR_CANDIDATE', 'AUTHOR')]
     eligible = [line for line in usable if labels[line.index][0] in
@@ -258,9 +322,11 @@ def extract_metadata(results, min_score=.6, image_size=None, use_ner=False):
         group = []
         used_rows = []
         for row in rows[i:i+8]:
-            if used_rows and (not linked_rows(used_rows[-1],row)
-                              or _blocked_link(used_rows[-1],row,lines,labels)):
-                break
+            if used_rows:
+                continuation = _continuation_link(used_rows[-1],row)
+                if (not (linked_rows(used_rows[-1],row) or _stacked_link(used_rows[-1],row,used_rows) or continuation)
+                    or _blocked_link(used_rows[-1],row,lines,labels,allow_translator=continuation)):
+                    break
             used_rows.append(row)
             group.extend(row)
             # Consonant-only fragments need other readable lines as anchors.
@@ -277,6 +343,8 @@ def extract_metadata(results, min_score=.6, image_size=None, use_ner=False):
             coherence = .35 if len(group)==1 else min(1,.58+.12*len(group))
             score = (.43*size + .23*coherence + .10*tf + .08*position
                      + .08*confidence + .08*min(1,len(group)/4) - .35*person)
+            if len(used_rows)>1 and _continuation_link(used_rows[-2],row):
+                score += .20
             groups.append({'title':' '.join(line.text for line in group),
                            'score':round(max(0,score),4),
                            'ids':[line.index for line in group]})

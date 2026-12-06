@@ -1,4 +1,4 @@
-"""Streamlit interface for OCR Book Search 2.5.2."""
+"""Streamlit interface for OCR Book Search 2.5.4."""
 import hashlib
 import json
 import tempfile
@@ -6,15 +6,14 @@ from pathlib import Path
 from time import perf_counter
 from urllib.parse import urlsplit
 
-import cv2
 import streamlit as st
 
 from metadata_extractor import extract_metadata, isbn_valid, metadata_keywords
 from metadata_verifier import suggest_metadata
-from ocr_recovery import draw_result, recognize_cover
+from ocr_recovery import encode_preview, recognize_cover
 from serper_search import search_book
 
-APP_VERSION = "2.5.2"
+APP_VERSION = "2.5.4"
 st.set_page_config(page_title="Tìm sách từ ảnh bìa", page_icon="📚", layout="wide")
 
 
@@ -58,6 +57,9 @@ if uploaded is not None and st.button("Phân tích ảnh", type="primary"):
     st.session_state.pop("book_search", None)
     data = None
     config = dict(language=lang, recovery=recovery, use_ner=use_ner, max_side=max_side, min_score=min_score)
+    click_started = perf_counter()
+    progress = st.empty()
+    progress.info("Đã nhận yêu cầu. Đang chuẩn bị mô hình OCR...")
     try:
         with tempfile.TemporaryDirectory(prefix="book_ocr_") as directory:
             path = Path(directory) / ("input" + Path(uploaded.name).suffix.lower())
@@ -66,35 +68,41 @@ if uploaded is not None and st.button("Phân tích ảnh", type="primary"):
                 started = perf_counter()
                 ocr = load_ocr(lang)
                 timings = {"model_seconds": round(perf_counter() - started, 3)}
+                progress.info("Đang nhận diện chữ trên ảnh...")
                 results, img, ocr_warnings = recognize_cover(
                     ocr, path, recovery=recovery, min_score=min_score,
                     limit=max_side, stats=timings,
                 )
+            progress.info("Đang ghép tên sách và tạo ảnh xem trước...")
             started = perf_counter()
             metadata = extract_metadata(
                 results, min_score=min_score,
                 image_size=(img.shape[1], img.shape[0]), use_ner=use_ner,
             )
             timings["metadata_seconds"] = round(perf_counter() - started, 3)
-            preview = draw_result(img, results)
-            scale = min(1, 1100 / max(preview.shape[:2]))
-            if scale < 1:
-                preview = cv2.resize(preview, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+            started = perf_counter()
+            preview = encode_preview(img, results)
+            timings["preview_seconds"] = round(perf_counter() - started, 3)
+            timings["analysis_seconds"] = round(perf_counter() - click_started, 3)
             run_id = st.session_state.get("book_run", 0) + 1
             st.session_state["book_run"] = run_id
             data = dict(
                 version=APP_VERSION, run_id=run_id, image_id=fingerprint,
                 image_size=[int(img.shape[1]), int(img.shape[0])],
                 results=results, metadata=metadata, timings=timings, config=config,
-                warnings=ocr_warnings, preview=cv2.cvtColor(preview, cv2.COLOR_BGR2RGB),
+                warnings=ocr_warnings, preview=preview,
             )
             st.session_state["book_analysis"] = data
+            progress.empty()
     except Exception as exc:
+        progress.empty()
         st.error(f"Không phân tích được ảnh: {exc}")
         st.stop()
 
 if data:
     raw = data["metadata"]
+    timing = data["timings"]
+    st.caption(f"Xử lý phía máy chủ: {timing.get('analysis_seconds', timing.get('seconds', 0))} giây | Model: {timing.get('model_seconds', 0)} giây | OCR: {timing.get('seconds', 0)} giây | Xem trước: {timing.get('preview_seconds', 0)} giây")
     run_id = data["run_id"]
     left, right = st.columns(2)
     left.image(data["preview"], caption="Các vùng chữ OCR nhận diện được", use_container_width=True)
@@ -191,8 +199,9 @@ if data:
             f"Lấy model: {timing.get('model_seconds', 0)} giây | "
             f"Lọc thông tin: {timing.get('metadata_seconds', 0)} giây"
         )
-        st.dataframe(raw.get("lines", []), use_container_width=True)
-        st.dataframe(raw.get("candidates", []), use_container_width=True)
+        if st.checkbox("Hiện bảng chẩn đoán chi tiết", value=False):
+            st.dataframe(raw.get("lines", []), use_container_width=True)
+            st.dataframe(raw.get("candidates", []), use_container_width=True)
         diagnostic = {k: data[k] for k in ("version", "image_size", "results", "metadata", "timings", "config", "warnings")}
         diagnostic["keywords"] = metadata_keywords(raw)
         st.download_button(

@@ -121,7 +121,7 @@ def supporting_author(metadata) -> str:
     candidate = _text(metadata.get("author_candidate"))
     evidence = metadata.get("author_evidence")
     if (candidate and metadata.get("status") == "needs_review"
-            and evidence in {"compact_heading", "camelcase_heading", "layout_name"}):
+            and evidence in {"compact_heading", "camelcase_heading", "layout_name", "split_name_with_translator"}):
         # The caller keeps this labelled as a candidate in the UI.
         return candidate
     return ""

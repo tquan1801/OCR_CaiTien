@@ -103,3 +103,17 @@ def draw_result(img,results):
         for x,y,rr,z in r.get('rec_boxes',[]):
             cv2.rectangle(canvas,(x,y),(rr,z),(0,200,0),max(2,img.shape[1]//400))
     return canvas
+
+
+def encode_preview(img, results, limit=900):
+    """Resize first, annotate in preview coordinates, encode once per analysis."""
+    h,w=img.shape[:2]
+    scale=min(1.0,limit/max(h,w))
+    W,H=max(1,round(w*scale)),max(1,round(h*scale))
+    canvas=cv2.resize(img,(W,H),interpolation=cv2.INTER_AREA) if scale<1 else img.copy()
+    for result in results:
+        for x,y,r,z in result.get('rec_boxes',[]):
+            cv2.rectangle(canvas,(round(x*W/w),round(y*H/h)),(round(r*W/w),round(z*H/h)),(0,200,0),max(2,W//400))
+    ok,encoded=cv2.imencode('.jpg',canvas,[cv2.IMWRITE_JPEG_QUALITY,85])
+    if not ok: raise ValueError('Cannot encode OCR preview')
+    return encoded.tobytes()
