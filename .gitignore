@@ -1,0 +1,32 @@
+# Môi trường ảo
+venv/
+.venv/
+
+# Bí mật
+.env
+
+# Python
+__pycache__/
+*.pyc
+*.py[cod]
+.ipynb_checkpoints/
+
+# Build / đóng gói
+build/
+dist/
+*.egg-info/
+*.spec
+
+# IDE / hệ điều hành
+.vscode/
+.idea/
+.vs/
+*.DS_Store
+*.log
+
+# kết quả chạy và cache
+ocr_output/
+corpus/serper_cache/
+anh_bia/
+tieu_thuyet/
+tmp_pre.png

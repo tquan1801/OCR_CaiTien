@@ -1,0 +1,10 @@
+paddlepaddle
+paddlex[ocr]
+paddleocr
+opencv-python
+numpy
+requests
+python-dotenv
+underthesea
+scikit-learn
+streamlit
