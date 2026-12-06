@@ -1,0 +1,23 @@
+.git
+venv
+.env
+__pycache__
+ocr_output
+anh_bia
+tieu_thuyet
+images
+corpus/serper_cache
+usage.json
+# mã nguồn PaddleOCR gốc: không cần, đã cài qua pip
+paddleocr
+ppocr
+ppstructure
+tools
+deploy
+docs
+doc
+tests
+test_tipc
+benchmark
+applications
+configs
