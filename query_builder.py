@@ -1,17 +1,44 @@
-from keywords import strip_accents
+"""Produce at most one internal query; no exposed search budget or editor."""
+import re
+from keywords import supporting_author, tokenize_line
+
+
+def _valid_isbn(value: str) -> bool:
+    if len(value) == 13 and value.isdigit() and value.startswith(("978", "979")):
+        return sum(int(c) * (1 if i % 2 == 0 else 3) for i, c in enumerate(value)) % 10 == 0
+    if re.fullmatch(r"\d{9}[\dX]", value):
+        return sum((10-i) * (10 if c == "X" else int(c)) for i, c in enumerate(value)) % 11 == 0
+    return False
+
+
+def build_query(metadata, keywords=None) -> str:
+    """Anchor a single query on the complete OCR/user-selected title.
+
+    The optional keywords argument is retained only for callers migrating from
+    V2.5. It never replaces a missing title with a generic/brand-only query.
+    The network layer converts accents immediately before calling Serper.
+    """
+    if metadata.get("can_search") is False:
+        return ""
+    isbn = re.sub(r"[\s-]", "", str(metadata.get("isbn") or "")).upper()
+    if _valid_isbn(isbn):
+        # A checksum-valid ISBN is usable even when the title remains unknown.
+        return f'"{isbn}" sách'
+    if metadata.get("status") == "insufficient":
+        return ""
+    title = " ".join(str(metadata.get("title") or "").replace('"', "").split())
+    tokens = tokenize_line(title)
+    if not tokens or set(tokens) <= {"sách", "sach", "book", "books"}:
+        return ""
+    author = supporting_author(metadata)
+    parts = [title]
+    if author and author.casefold() != title.casefold():
+        parts.append(author)
+    parts.append("sách")
+    return " ".join(parts)
 
 
 def build_queries(metadata, keywords=()):
-    t=(metadata.get('title') or '').replace('"','').strip()
-    a=(metadata.get('author') or '').replace('"','').strip()
-    isbn=metadata.get('isbn'); queries=[]
-    if isbn: queries.append(f'"{isbn}" sách')
-    # OCR titles may contain omissions; do not require an exact phrase.
-    if t and a and not metadata.get('title_is_partial'): queries.append(f'"{t}" "{a}"')
-    if t: queries.append(f'{t} {a} sách')
-    if t and a: queries.append(f'{t} sách')
-    if t: queries.append(f'{strip_accents(t)} {strip_accents(a)} sách')
-    for c in metadata.get('candidates',[]):
-        if c['title'] != t: queries.append(f"{c['title']} {a} sách")
-    if keywords: queries.append(' '.join(keywords)+' sách')
-    return list(dict.fromkeys(' '.join(q.split()) for q in queries if q.strip()))
+    """Migration helper: returns [] or [one_query], never fallback queries."""
+    query = build_query(metadata, keywords)
+    return [query] if query else []

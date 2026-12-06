@@ -1,6 +1,7 @@
 import unittest
 from metadata_extractor import extract_metadata, metadata_keywords
-from query_builder import build_queries
+from query_builder import build_query
+from serper_search import normalize_search_query
 
 class MixedLayoutTests(unittest.TestCase):
     def atomic(self):
@@ -12,15 +13,15 @@ class MixedLayoutTests(unittest.TestCase):
         self.assertEqual(m['title'],'atomic habits')
         self.assertEqual(m['author'],'JAMES CLEAR')
         self.assertEqual(m['subtitle'],'THAY ĐỔI TÍ HON HIỆU QUẢ BẤT NGỜ')
-        self.assertEqual(build_queries(m)[0],'atomic habits JAMES CLEAR sách')
-        self.assertNotIn('thói',metadata_keywords(m)[1])
+        self.assertEqual(normalize_search_query(build_query(m)).casefold(), 'atomic habits james clear sach')
+        self.assertNotIn('thói', ' '.join(metadata_keywords(m)).casefold())
     def test_textbook(self):
         texts=['BỘ GIÁO DC VÀ ĐÀO TO','GIÁO TRINH','TRIẾT HỌC','MÁC-LÊNIN','(Dành cho bc đi hc h không chuyên lý lun chính tr)','ST','NHÀ XUẤT BẢN CHÍNH TRỊ QUỐC GIA SỰ THẬT']
         boxes=[[309,140,540,170],[284,274,575,335],[299,370,562,437],[284,430,581,490],[222,492,648,526],[253,739,301,790],[301,756,632,784]]
         m=extract_metadata([{'rec_texts':texts,'rec_boxes':boxes,'rec_scores':[.95]*len(texts)}],image_size=(767,832))
         self.assertEqual(m['title'],'GIÁO TRINH TRIẾT HỌC MÁC-LÊNIN')
         self.assertEqual(m['institution'],texts[0]); self.assertEqual(m['audience'],texts[4]); self.assertEqual(m['author'],'')
-        self.assertNotIn('Dành cho',build_queries(m)[0])
+        self.assertNotIn('Dành cho',build_query(m))
     def test_english_title_not_author(self):
         m=extract_metadata([{'rec_texts':['ATOMIC HABITS'],'rec_boxes':[[20,15,300,70]],'rec_scores':[.99]}],image_size=(320,450))
         self.assertEqual(m['title'],'ATOMIC HABITS'); self.assertEqual(m['author'],'')

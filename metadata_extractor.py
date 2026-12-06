@@ -1,8 +1,10 @@
 import re
 from dataclasses import asdict
 from functools import lru_cache
+from statistics import median
 from layout_analyzer import read_lines, group_rows, linked_rows, row_box
-from keywords import strip_accents, is_publisher_line, KNOWN_PUBLISHERS, tokenize_line, term_scores
+from keywords import (strip_accents, is_publisher_line, KNOWN_PUBLISHERS,
+                      tokenize_line, local_tfidf_scores, select_keyword_phrases)
 
 
 def isbn_valid(s):
@@ -54,7 +56,19 @@ def classify(line, use_ner):
     if re.search(r'\b(nguoi dich|dich gia|hieu dinh|minh hoa)\b|\bdich$',p): return 'TRANSLATOR',0
     if re.match(r'^tac gia\b',p): return 'AUTHOR',1
     if re.match(r'^(chu bien|bien soan)\b',p): return 'CONTRIBUTOR',0
-    if not p or (len(p)<=3 and not any(c in 'aeiouy0123456789' for c in p)) or (len(flat)>15 and len(p.split())==1): return 'NOISE',0
+    # Collection/series captions alone are too ambiguous to name a book.
+    # Keep them visible as uncertain labels, rather than silently treating them as titles.
+    if (re.search(r'\b(collection|collections|series|imprint)\b', p)
+            and 2 <= len(p.split()) <= 4 and line.text.isupper()):
+        return 'SERIES_CANDIDATE',0
+    if not p:
+        return 'NOISE',0
+    # OCR can lose all vowels in stylized title words. Retain the fragment until
+    # geometry decides whether it belongs to a coherent title block.
+    if len(flat) <= 3 and not any(c in 'aeiouy0123456789' for c in flat):
+        return 'FRAGMENT_CANDIDATE',0
+    if len(flat) > 40 and len(p.split()) == 1:
+        return 'NOISE',0
     a=person_score(line.text,use_ner)
     return ('AUTHOR_CANDIDATE' if a>=.75 else 'CANDIDATE'),a
 
@@ -135,71 +149,226 @@ def interleaved_rows(rows, i):
     if not all(ord(ch)<128 for ch in main) or not any(ord(ch)>127 and ch.isalpha() for ch in middle): return None
     return a+c, b
 
-def extract_metadata(results, corpus=None, min_score=.6, image_size=None, use_ner=False):
-    lines=read_lines(results,min_score,image_size)
-    labels={l.index:classify(l,use_ner) for l in lines}
+
+def split_camel_heading(text):
+    """Split visible case boundaries only; never guess missing spaces in ALLCAPS."""
+    return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", text)
+
+
+def compact_heading_candidates(lines, labels):
+    """Find uncertain isolated headings above a coherent multi-line title.
+
+    A compact name is not asserted to be a person. It is supporting text and
+    raises a review flag. No dictionary of author/book names is consulted.
+    """
+    evidence = {}
+    accepted = {'CANDIDATE', 'FRAGMENT_CANDIDATE'}
+    for heading in lines:
+        if labels[heading.index][0] != 'CANDIDATE' or not heading.box:
+            continue
+        text = heading.text.strip()
+        if len(text.split()) != 1 or len(text) < 7 or not text.isalpha():
+            continue
+        split = split_camel_heading(text)
+        camel = split != text and 2 <= len(split.split()) <= 4
+        if not (camel or text.isupper()):
+            continue
+        hx, hy, hr, hz = heading.box
+        hh = hz-hy
+        lower = [line for line in lines if line.box
+                 and labels[line.index][0] in accepted
+                 and line.index != heading.index and line.box[1] >= hz]
+        rows = group_rows(lower)
+        if not rows:
+            continue
+        # The candidate must head the first nearby connected block, not any
+        # unrelated paragraph elsewhere on the cover.
+        chain = [rows[0]]
+        for row in rows[1:6]:
+            if not linked_rows(chain[-1], row):
+                break
+            chain.append(row)
+        if len(chain) < 3:
+            continue
+        block = [line for row in chain for line in row]
+        meaningful = sum(labels[line.index][0] == 'CANDIDATE' for line in block)
+        if meaningful < 2:
+            continue
+        heights = [line.box[3]-line.box[1] for line in block]
+        mh = median(heights)
+        bounds = row_box(block)
+        bx, by, br, bz = bounds
+        overlap = max(0, min(hr,br)-max(hx,bx))/min(hr-hx,br-bx)
+        if overlap < .45 or by-hz > 1.5*max(hh,mh):
+            continue
+        # A giant all-caps line is a separate typography layer. CamelCase
+        # names may instead be much smaller than the title below.
+        if text.isupper() and hh < 1.7*mh:
+            continue
+        if camel and hh > .80*mh:
+            continue
+        labels[heading.index] = ('AUTHOR_SUPPORT', .64)
+        evidence[heading.index] = {
+            'text': split,
+            'reason': 'camelcase_heading' if camel else 'compact_heading',
+            'raw': text,
+        }
+    return evidence
+
+
+def _blocked_link(a, b, lines, labels):
+    """Do not bridge across an excluded credit, review or branding row."""
+    A, B = row_box(a), row_box(b)
+    if not A or not B:
+        return False
+    low = (A[1]+A[3])/2
+    high = (B[1]+B[3])/2
+    allowed = {'CANDIDATE', 'FRAGMENT_CANDIDATE'}
+    for line in lines:
+        if not line.box or labels[line.index][0] in allowed:
+            continue
+        x,y,r,z = line.box
+        cy = (y+z)/2
+        if low < cy < high:
+            span = (min(A[0],B[0]), max(A[2],B[2]))
+            if max(0,min(r,span[1])-max(x,span[0]))/min(r-x,span[1]-span[0]) >= .35:
+                return True
+    return False
+
+def extract_metadata(results, min_score=.6, image_size=None, use_ner=False):
+    """Choose metadata with layout evidence; no persistent/user corpus is used."""
+    lines = read_lines(results, min_score, image_size)
+    labels = {line.index: classify(line, use_ner) for line in lines}
     review_blocks(lines, labels)
     foreign_author_candidates(lines, labels)
-    usable=[l for l in lines if labels[l.index][0] in ('CANDIDATE','AUTHOR_CANDIDATE','AUTHOR')]
-    scores=term_scores(' '.join(t for l in usable if labels[l.index][0]=='CANDIDATE' for t in tokenize_line(l.text)),corpus)
-    max_tf=max(scores.values(),default=1) or 1
-    groups=[]
-    rows=group_rows([l for l in usable if labels[l.index][0]=='CANDIDATE'])
+    heading_evidence = compact_heading_candidates(lines, labels)
+    usable = [line for line in lines if labels[line.index][0] in
+              ('CANDIDATE', 'FRAGMENT_CANDIDATE', 'AUTHOR_CANDIDATE', 'AUTHOR')]
+    eligible = [line for line in usable if labels[line.index][0] in
+                ('CANDIDATE', 'FRAGMENT_CANDIDATE')]
+    scores = local_tfidf_scores([line.text for line in eligible])
+    max_tf = max(scores.values(), default=1) or 1
+    # Author typography must not shrink the salience of every title line.
+    size_reference = max((line.size for line in eligible), default=1) or 1
+    rows = group_rows(eligible)
     if not rows:
-        rows=group_rows([l for l in usable if labels[l.index][0]=='AUTHOR_CANDIDATE'])
-    for i,row in enumerate(rows):
-        group=[]; used_rows=[]
-        for n in rows[i:i+5]:
-            if used_rows and not linked_rows(used_rows[-1],n): break
-            used_rows.append(n); group.extend(n)
-            tokens=[t for q in group for t in tokenize_line(q.text)]
-            tf=sum(scores.get(t,0)/max_tf for t in tokens)/max(1,len(tokens))
-            size=sum(q.size for q in group)/len(group)
-            conf=sum(q.confidence for q in group)/len(group)
-            pos=sum(1-abs(q.position-.45) for q in group)/len(group)
-            person=max(labels[q.index][1] for q in group)
-            coherence=.35 if len(group)==1 else min(1,.58+.12*len(group))
-            score=.43*size+.23*coherence+.10*tf+.08*pos+.08*conf+.08*min(1,len(group)/4)-.35*person
-            groups.append({'title':' '.join(q.text for q in group),'score':round(max(0,score),4),'ids':[q.index for q in group]})
-    # Bridge a smaller translated-title row instead of terminating at it.
-    interleaved={}
+        rows = group_rows([line for line in usable if labels[line.index][0] == 'AUTHOR_CANDIDATE'])
+    groups = []
+    for i in range(len(rows)):
+        group = []
+        used_rows = []
+        for row in rows[i:i+8]:
+            if used_rows and (not linked_rows(used_rows[-1],row)
+                              or _blocked_link(used_rows[-1],row,lines,labels)):
+                break
+            used_rows.append(row)
+            group.extend(row)
+            # Consonant-only fragments need other readable lines as anchors.
+            if all(labels[line.index][0] == 'FRAGMENT_CANDIDATE' for line in group):
+                continue
+            if len(group) == 1 and labels[group[0].index][0] == 'FRAGMENT_CANDIDATE':
+                continue
+            tokens = [token for line in group for token in tokenize_line(line.text)]
+            tf = sum(scores.get(token,0)/max_tf for token in tokens)/max(1,len(tokens))
+            size = sum(min(1,line.size/size_reference) for line in group)/len(group)
+            confidence = sum(line.confidence for line in group)/len(group)
+            position = sum(1-abs(line.position-.45) for line in group)/len(group)
+            person = max(labels[line.index][1] for line in group)
+            coherence = .35 if len(group)==1 else min(1,.58+.12*len(group))
+            score = (.43*size + .23*coherence + .10*tf + .08*position
+                     + .08*confidence + .08*min(1,len(group)/4) - .35*person)
+            groups.append({'title':' '.join(line.text for line in group),
+                           'score':round(max(0,score),4),
+                           'ids':[line.index for line in group]})
+    # Preserve the existing two-layer bilingual-title layout support.
+    interleaved = {}
     for i in range(len(rows)-2):
-        pair=interleaved_rows(rows,i)
-        if not pair: continue
-        main,secondary=pair
-        ids=[q.index for q in main]
-        base=max((g['score'] for g in groups if set(g['ids']).issubset(ids)),default=0)
-        groups.append({'title':' '.join(q.text for q in main),'score':round(min(1,base+.13),4),'ids':ids})
-        # Keep the translated text separately, never append to the original title.
-        following=rows[i+3] if i+3<len(rows) else []
+        pair = interleaved_rows(rows,i)
+        if not pair:
+            continue
+        main, secondary = pair
+        ids = [line.index for line in main]
+        base = max((g['score'] for g in groups if set(g['ids']).issubset(ids)),default=0)
+        groups.append({'title':' '.join(line.text for line in main),
+                       'score':round(min(1,base+.13),4),'ids':ids})
+        following = rows[i+3] if i+3<len(rows) else []
         if following and row_box(following):
-            A=row_box(rows[i+2]); B=row_box(following)
-            h=max(q.box[3]-q.box[1] for q in rows[i+2]); H=max(q.box[3]-q.box[1] for q in following)
-            overlap=max(0,min(A[2],B[2])-max(A[0],B[0]))/min(A[2]-A[0],B[2]-B[0])
+            A, B = row_box(rows[i+2]), row_box(following)
+            h = max(line.box[3]-line.box[1] for line in rows[i+2])
+            H = max(line.box[3]-line.box[1] for line in following)
+            overlap = max(0,min(A[2],B[2])-max(A[0],B[0]))/min(A[2]-A[0],B[2]-B[0])
             if H<=.55*h and -.55*h<=B[1]-A[3]<=.45*h and overlap>=.65:
-                secondary=secondary+following
-        interleaved[tuple(ids)]=secondary
-    groups.sort(key=lambda g:g['score'],reverse=True)
-    # Retain a person-like title as fallback if it is the only candidate.
-    best=groups[0] if groups else {'title':'','score':0,'ids':[]}
-    secondary=interleaved.get(tuple(best['ids']),[])
-    for q in secondary: labels[q.index]=('SUBTITLE',0)
-    authors=sorted([l for l in usable if labels[l.index][1]>=.75 and l.index not in best['ids'] and (l.size>=.18 or labels[l.index][1]>=.82 or labels[l.index][0]=='AUTHOR')],key=lambda l:(labels[l.index][1],l.confidence),reverse=True)
-    author=re.sub(r'^tác giả\s*[:：-]?\s*','',authors[0].text,flags=re.I) if authors else ''
-    if authors and strip_accents(author).startswith('tac gia '): author=' '.join(author.split()[2:]).lstrip(': -')
-    diagnostics=[]
-    for l in lines:
-        label= 'TITLE' if l.index in best['ids'] else 'AUTHOR' if authors and l.index==authors[0].index else labels[l.index][0]
-        diagnostics.append({**asdict(l),'label':label,'author_score':labels[l.index][1]})
-    return {'title':best['title'],'author':author,'isbn':next((s for l in lines if (s:=detect_isbn(l.text))),None),'publisher':next((l.text for l in lines if labels[l.index][0]=='PUBLISHER'),''),'institution':next((l.text for l in lines if labels[l.index][0]=='INSTITUTION'),''),'audience':next((l.text for l in lines if labels[l.index][0]=='AUDIENCE'),''),'subtitle':' '.join(q.text for q in secondary),'title_score':best['score'],'title_is_partial':True,'candidates':groups[:5],'lines':diagnostics}
+                secondary += following
+        interleaved[tuple(ids)] = secondary
+    # A strict subset is not a complete title when its compatible full block
+    # has essentially equal support. This prevents dropping short first/last words.
+    original_scores = {tuple(group['ids']): group['score'] for group in groups}
+    for group in groups:
+        contained = [other for other in groups
+                     if set(group['ids']) < set(other['ids'])
+                     and original_scores[tuple(other['ids'])] >= original_scores[tuple(group['ids'])]-.06]
+        if contained:
+            group['score'] = round(max(0, group['score']-.055),4)
+    groups.sort(key=lambda group: group['score'], reverse=True)
+    best = groups[0] if groups else {'title':'','score':0,'ids':[]}
+    selected = [next(line for line in lines if line.index==idx) for idx in best['ids']]
+    secondary = interleaved.get(tuple(best['ids']),[])
+    for line in secondary:
+        labels[line.index] = ('SUBTITLE',0)
+    authors = sorted([line for line in usable
+                      if labels[line.index][1]>=.75 and line.index not in best['ids']
+                      and (line.size>=.18 or labels[line.index][1]>=.82
+                           or labels[line.index][0]=='AUTHOR')],
+                     key=lambda line:(labels[line.index][1],line.confidence),reverse=True)
+    author = re.sub(r'^tác giả\s*[:：-]?\s*','',authors[0].text,flags=re.I) if authors else ''
+    if authors and strip_accents(author).startswith('tac gia '):
+        author = ' '.join(author.split()[2:]).lstrip(': -')
+    supporting = next(iter(heading_evidence.values()), None)
+    author_candidate = supporting['text'] if supporting and not author else ''
+    author_evidence = supporting['reason'] if author_candidate else ('layout_name' if authors and labels[authors[0].index][1]==.82 else '')
+    isbn = next((value for line in lines if (value:=detect_isbn(line.text))),None)
+    fragments = [line.text for line in selected]
+    weak_fragments = [line.text for line in selected if labels[line.index][0]=='FRAGMENT_CANDIDATE']
+    warnings = []
+    if author_candidate:
+        warnings.append('Dòng chữ phía trên có thể là tên tác giả; chưa đủ căn cứ xác nhận.')
+    if weak_fragments:
+        warnings.append('Tên sách chứa mảnh chữ OCR chưa rõ. Hệ thống giữ nguyên chữ đã đọc, không tự sửa chính tả.')
+    if not best['title'] and not isbn:
+        status = 'insufficient'
+        if any(label[0]=='SERIES_CANDIDATE' for label in labels.values()):
+            warnings.append('Chỉ nhận diện được dòng có thể là tên bộ sưu tập. Hãy kiểm tra ảnh bìa hoặc nhập tên sách.')
+        else:
+            warnings.append('Chưa đủ dữ liệu để xác định tên sách. Hãy dùng ảnh rõ hơn hoặc nhập tên sách.')
+    else:
+        status = 'needs_review' if warnings else 'candidate'
+    diagnostics = []
+    for line in lines:
+        role = ('TITLE' if line.index in best['ids'] else
+                'AUTHOR' if authors and line.index==authors[0].index else labels[line.index][0])
+        diagnostics.append({**asdict(line),'label':role,'author_score':labels[line.index][1]})
+    # Keep alternative compact headings visible for inspection without using
+    # them as the selected title or claiming they are confirmed names.
+    alternatives = groups[:5]
+    for idx, evidence in heading_evidence.items():
+        if len(alternatives)<5:
+            alternatives.append({'title':evidence['raw'],'score':0,'ids':[idx],
+                                 'role':'uncertain_heading'})
+    return {
+        'title':best['title'], 'title_fragments':fragments, 'author':author,
+        'author_candidate':author_candidate, 'author_evidence':author_evidence,
+        'isbn':isbn,
+        'publisher':next((line.text for line in lines if labels[line.index][0]=='PUBLISHER'),''),
+        'institution':next((line.text for line in lines if labels[line.index][0]=='INSTITUTION'),''),
+        'audience':next((line.text for line in lines if labels[line.index][0]=='AUDIENCE'),''),
+        'subtitle':' '.join(line.text for line in secondary),
+        'title_score':best['score'], 'title_is_partial':True,
+        'candidates':alternatives, 'lines':diagnostics,
+        'status':status, 'warnings':warnings,
+        'can_search':bool(best['title'] or isbn),
+    }
 
 
-def metadata_keywords(metadata, corpus=None, k=3):
-    """Rank terms only from selected title; keep author as an intact phrase."""
-    title=metadata.get('title') or ''
-    author=metadata.get('author') or ''
-    doc=' '.join(tokenize_line(title))
-    scores=term_scores(doc,corpus)
-    terms=[t.replace('_',' ') for t in sorted(scores,key=scores.get,reverse=True)]
-    if author: terms=[author]+terms
-    return list(dict.fromkeys(terms))[:max(2,min(4,k))],doc
+def metadata_keywords(metadata):
+    """Automatically select phrases; no corpus or user-selected top-k."""
+    return select_keyword_phrases(metadata)

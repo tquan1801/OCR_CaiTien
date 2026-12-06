@@ -1,185 +1,166 @@
-import json
+"""Lightweight keyword phrases computed from the current cover only.
+
+IDF is local: every nonempty OCR line in the current image is a document.
+It is only a secondary ranking signal, not a learned language model. No
+reference dataset is loaded, accumulated, or written to disk.
+"""
+from collections import Counter
+from difflib import SequenceMatcher
+from functools import lru_cache
 import math
 import re
 import unicodedata
-from collections import Counter, defaultdict
-from pathlib import Path
 
-from functools import lru_cache
-try:
-    from underthesea import word_tokenize
-except ImportError:
-    def word_tokenize(text, format="text"):
-        return text
-from difflib import SequenceMatcher
-CORPUS_PATH = Path("corpus/corpus.json")
-MIN_CORPUS_DOCS = 5   # ít hơn số này thì IDF không đáng tin -> dùng fallback
 
-STOPWORDS = {
+KNOWN_PUBLISHERS = (
+    "nha nam", "kim dong", "alphabooks", "first news", "thai ha", "dong a",
+    "omega plus", "1980 books", "skybooks", "bach viet", "pace books", "mcbooks",
+)
+PUBLISHER_MARKERS = ("nha xuat ban", "nxb")
+# These words remain in title strings. They only receive less salience when
+# choosing which *complete phrases* to present as keywords.
+CONNECTORS = frozenset({
     "và", "của", "là", "có", "cho", "những", "các", "một", "được", "trong",
     "với", "để", "này", "khi", "từ", "như", "về", "không", "cũng", "đã",
-    "nxb", "nhà_xuất_bản", "xuất_bản", "tác_giả", "tái_bản", "dịch",
-    "biên_soạn", "chủ_biên", "tập", "giá", "bản", "in", "lần", "isbn",
-}
+    "qua", "trên", "dưới", "giữa", "the", "of", "and", "a", "an", "in", "to",
+})
 
 
-# ---------- Làm sạch & tách từ ----------
 def clean_text(text: str) -> str:
-    text = unicodedata.normalize("NFC", str(text)).lower()
-    text = re.sub(r"[^\w\s]", " ", text)
-    return re.sub(r"\s+", " ", text).strip()
+    """Normalize for comparison/scoring; callers keep original title strings."""
+    text = unicodedata.normalize("NFC", str(text)).casefold()
+    return " ".join(re.findall(r"[^\W_]+", text, re.UNICODE))
 
 
 @lru_cache(maxsize=4096)
 def tokenize_line(text: str) -> tuple[str, ...]:
-    cleaned = clean_text(text)
-    if not cleaned:
-        return ()
-    tokens = word_tokenize(cleaned, format="text").split()
-    return tuple(t for t in tokens
-            if t not in STOPWORDS and len(t) > 1 and (not t.replace("_", "").isdigit() or len(t) >= 2))
+    """Retain short fragments, digits and function words; geometry assigns roles."""
+    return tuple(clean_text(text).split())
 
 
-# ---------- Đọc kết quả PaddleOCR 3.x ----------
-def extract_lines(ocr_result, min_score: float = 0.6):
-    """Trả về list (text, độ lớn chữ 0..1) từ kết quả ocr.predict()."""
-    lines = []
-    for res in ocr_result or []:
-        texts = list(res.get("rec_texts", []))
-        scores = list(res.get("rec_scores", []))
-        boxes = res.get("rec_boxes")
-        if boxes is not None and len(boxes) == len(texts):
-            heights = [float(b[3] - b[1]) for b in boxes]
-        else:
-            heights = [1.0] * len(texts)
-        max_h = max(heights, default=1.0) or 1.0
-        for t, s, h in zip(texts, scores, heights):
-            if float(s) >= min_score and str(t).strip():
-                lines.append((t, h / max_h))
-    return lines
-
-
-def build_document(lines):
-    tokens, size_w = [], defaultdict(float)
-    for text, h in lines:
-        toks = tokenize_line(text)
-        tokens.extend(toks)
-        for t in toks:
-            size_w[t] = max(size_w[t], h)
-    return " ".join(tokens), size_w
-
-
-# ---------- Corpus tham chiếu ----------
-def load_corpus(path: Path = CORPUS_PATH) -> list[str]:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
-        return []
-    return [d for d in data if isinstance(d, str) and d.strip()] if isinstance(data, list) else []
-
-
-def save_corpus(docs: list[str], path: Path = CORPUS_PATH) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(docs, ensure_ascii=False, indent=2), encoding="utf-8")
-
-
-@lru_cache(maxsize=4)
-def _corpus_df(corpus):
-    df = Counter()
-    for doc in corpus:
-        df.update(set(doc.split()))
-    return df
-
-
-def term_scores(doc, corpus=None):
-    """Same smoothed IDF, sublinear TF and L2 normalization as V2.1.
-    Cache document frequencies; score only terms of the current document.
-    """
-    counts = Counter(doc.split())
-    if not counts:
-        return {}
-    docs = tuple(d for d in (corpus or ()) if isinstance(d, str) and d.strip())
-    if len(docs) < MIN_CORPUS_DOCS:
-        return {t: 1 + math.log(c) for t, c in counts.items()}
-    df = _corpus_df(docs)
-    # Original fit used corpus + current document, so N=len(docs)+1 and df+=1.
-    scores = {t: (1 + math.log(c)) * (1 + math.log((len(docs)+2)/(df[t]+2)))
-              for t, c in counts.items()}
-    norm = math.sqrt(sum(v*v for v in scores.values())) or 1
-    return {t: v/norm for t, v in scores.items()}
-
-
-# ---------- Trích xuất từ khóa ----------
-def extract_keywords(ocr_result, corpus=None, k: int = 3,
-                     min_score: float = 0.6, size_boost: float = 1.0):
-    """Trả về (keywords, document). `document` dùng để thêm vào corpus nếu muốn."""
-    k = max(2, min(4, k))
-    doc, size_w = build_document(extract_lines(ocr_result, min_score))
-    if not doc:
-        return [], ""
-
-    scores = term_scores(doc, corpus)
-
-    ranked = sorted(((t, s * (1 + size_boost * size_w.get(t, 0))) for t, s in scores.items()),
-                    key=lambda x: x[1], reverse=True)
-    return [t.replace("_", " ") for t, _ in ranked[:k]], doc
-
-
-
-# ---------- Tạo truy vấn tìm kiếm từ kết quả OCR ----------
 def strip_accents(text: str) -> str:
-    """Bỏ dấu tiếng Việt và ký tự lạ do OCR đọc sai: 'rừng' -> 'rung', 'ð' -> ''."""
-    text = unicodedata.normalize("NFD", text.replace("đ", "d").replace("Đ", "D"))
+    """Comparison form compatible with the existing metadata/ranking modules."""
+    text = unicodedata.normalize(
+        "NFD", str(text).replace("đ", "d").replace("Đ", "D")
+    )
     text = "".join(c for c in text if unicodedata.category(c) != "Mn")
     return re.sub(r"[^a-z0-9\s]", "", text.lower())
 
 
-PUBLISHER_MARKERS = ("nha xuat ban", "nxb")
-
-
 def is_publisher_line(plain: str) -> bool:
-    """Nhận ra dòng nhà xuất bản kể cả khi OCR đọc sai vài ký tự."""
     words = plain.split()
     if not words:
         return False
     if words[0] == "nxb":
         return True
-    head = " ".join(words[:3])        # ví dụ 'nha xukt gan'
-    return SequenceMatcher(None, head, "nha xuat ban").ratio() >= 0.7
+    return SequenceMatcher(None, " ".join(words[:3]), "nha xuat ban").ratio() >= .7
 
 
-# Cụm quảng cáo/giải thưởng hay in trên bìa, không thuộc tên sách (đã bỏ dấu)
-NOISE_PHRASES = (
-    "binh chon", "bia sach cua nam", "best seller", "bestseller",
-    "ban chay", "giai thuong", "tai ban", "an pham",
-)
-# Nhà xuất bản phổ biến (không có chữ "NXB" trên bìa), đã bỏ dấu
-KNOWN_PUBLISHERS = (
-    "nha nam", "kim dong", "alphabooks", "first news", "thai ha", "dong a",
-    "omega plus", "1980 books", "skybooks", "bach viet", "pace books", "mcbooks",
-)
-VOWELS = set("aeiouy")
+def local_tfidf_scores(documents) -> dict[str, float]:
+    """Maximum per-line sublinear TF × smoothed local IDF for each token.
+
+    IDF(t) = 1 + log((1 + number_of_lines) / (1 + lines_containing_t)).
+    For one nonempty line IDF is exactly 1, so the result is TF only.
+    Empty lines are ignored. No cross-image statistics or files are involved.
+    """
+    counts = [Counter(tokenize_line(str(text))) for text in documents if str(text).strip()]
+    counts = [count for count in counts if count]
+    if not counts:
+        return {}
+    document_frequency = Counter()
+    for count in counts:
+        document_frequency.update(count.keys())
+    total = len(counts)
+    scores = {}
+    for count in counts:
+        for token, frequency in count.items():
+            idf = 1.0 + math.log((1.0 + total) / (1.0 + document_frequency[token]))
+            value = (1.0 + math.log(frequency)) * idf
+            scores[token] = max(scores.get(token, 0.0), value)
+    return scores
 
 
-def is_known_publisher(plain: str, threshold: float = 0.65) -> bool:
-    """So khớp mờ cả dòng với tên nhà xuất bản phổ biến (chịu được OCR đọc sai)."""
-    flat = plain.replace(" ", "")
-    if not 6 <= len(flat) <= 14:
-        return False
-    return any(SequenceMatcher(None, flat, p.replace(" ", "")).ratio() >= threshold
-               for p in KNOWN_PUBLISHERS)
+def _text(value) -> str:
+    return " ".join(str(value or "").split())
 
 
-def clean_plain(plain: str) -> str:
-    """Bỏ cụm quảng cáo và token rác ngắn không có nguyên âm (ví dụ 'rp')."""
-    for phrase in NOISE_PHRASES:
-        plain = plain.replace(phrase, " ")
-    return " ".join(w for w in plain.split()
-                    if len(w) > 3 or set(w) & VOWELS)
+def _phrase_parts(metadata) -> list[str]:
+    title = _text(metadata.get("title"))
+    fragments = [_text(value) for value in metadata.get("title_fragments", ())]
+    fragments = [value for value in fragments if value]
+    # Editing the title must not accidentally reuse stale OCR fragments.
+    if not fragments or clean_text(" ".join(fragments)) != clean_text(title):
+        return [title] if title else []
+    parts = []
+    buffer = ""
+    for fragment in fragments:
+        words = tokenize_line(fragment)
+        buffered = tokenize_line(buffer)
+        if not buffer:
+            buffer = fragment
+        elif (len(buffered) < 3 or len(words) <= 1
+              or buffered[-1] in CONNECTORS or words[0] in CONNECTORS):
+            buffer += " " + fragment
+        else:
+            parts.append(buffer)
+            buffer = fragment
+    if buffer:
+        # A final short fragment belongs to the preceding title phrase.
+        if parts and len(tokenize_line(buffer)) < 3:
+            parts[-1] += " " + buffer
+        else:
+            parts.append(buffer)
+    return parts
 
 
-def build_query(ocr_result, min_score: float = 0.6) -> str:
-    from metadata_extractor import extract_metadata
-    from query_builder import build_queries
-    queries = build_queries(extract_metadata(ocr_result, load_corpus(), min_score))
-    return queries[0] if queries else ""
+def supporting_author(metadata) -> str:
+    """Use OCR-supported text only; no spelling guesses or name dictionaries."""
+    author = _text(metadata.get("author"))
+    if author:
+        return author
+    candidate = _text(metadata.get("author_candidate"))
+    evidence = metadata.get("author_evidence")
+    if (candidate and metadata.get("status") == "needs_review"
+            and evidence in {"compact_heading", "camelcase_heading", "layout_name"}):
+        # The caller keeps this labelled as a candidate in the UI.
+        return candidate
+    return ""
+
+
+def select_keyword_phrases(metadata) -> list[str]:
+    """Select a variable count of coherent phrases, with no user-supplied k.
+
+    Keep phrases covering at least 90% of the local phrase salience. This may
+    keep one, several, or all phrases. Crucially, queries use the full selected
+    title separately; this display selection never removes title words from it.
+    """
+    if metadata.get("can_search") is False or metadata.get("status") == "insufficient":
+        return []
+    parts = _phrase_parts(metadata)
+    if not parts:
+        return []
+    docs = [line.get("text", "") for line in metadata.get("lines", ())
+            if isinstance(line, dict) and line.get("label") in {
+                "TITLE", "AUTHOR", "AUTHOR_CANDIDATE", "CANDIDATE", "FRAGMENT"
+            }]
+    scores = local_tfidf_scores(docs or metadata.get("title_fragments") or parts)
+    weights = []
+    for part in parts:
+        tokens = tokenize_line(part)
+        weight = sum(scores.get(t, 1.0) * (.2 if t in CONNECTORS else 1.0)
+                     for t in tokens)
+        weights.append(max(weight, .1))
+    ranked_indices = sorted(range(len(parts)), key=lambda i: (-weights[i], i))
+    target = .90 * sum(weights)
+    chosen = set()
+    retained = 0.0
+    for index in ranked_indices:
+        chosen.add(index)
+        retained += weights[index]
+        if retained >= target:
+            break
+    selected = [part for index, part in enumerate(parts) if index in chosen]
+    author = supporting_author(metadata)
+    if author and clean_text(author) not in {clean_text(value) for value in selected}:
+        selected.append(author)
+    return list(dict.fromkeys(selected))

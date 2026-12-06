@@ -1,0 +1,170 @@
+{
+  "provenance": {
+    "type": "screenshot_transcription",
+    "note": "OCR strings manually transcribed from user screenshots; bounding boxes are approximate display coordinates, not original PaddleOCR output. These tests verify metadata logic, not recognition accuracy on the original images.",
+    "needs_original_ocr_json": true,
+    "collection_limit": "The BLOOM COLLECTION screenshot only shows the predicted field and bottom of a photograph. Its single-line input below is synthetic because the complete cover/ocr output is unavailable."
+  },
+  "oversized_heading": {
+    "source": "image(20261206-100540).png",
+    "image_size": [
+      810,
+      868
+    ],
+    "observed_text": [
+      "HOANHTHAI",
+      "tiếng th dài",
+      "qua",
+      "rằng kim tuác",
+      "NHA XUẤT BẢN TRẺ"
+    ],
+    "note": "Publisher text was visible in the UI table, but its box is outside the pictured preview; it is excluded from this geometry fixture.",
+    "results": [
+      {
+        "rec_texts": [
+          "HOANHTHAI",
+          "tiếng th dài",
+          "qua",
+          "rằng kim tuác"
+        ],
+        "rec_scores": [
+          0.993,
+          0.888,
+          1.0,
+          0.827
+        ],
+        "rec_boxes": [
+          [
+            174,
+            294,
+            659,
+            430
+          ],
+          [
+            203,
+            432,
+            532,
+            489
+          ],
+          [
+            236,
+            490,
+            327,
+            535
+          ],
+          [
+            263,
+            529,
+            607,
+            584
+          ]
+        ]
+      }
+    ],
+    "expected_title": "tiếng th dài qua rằng kim tuác",
+    "expected_author_candidate": "HOANHTHAI"
+  },
+  "short_stacked_title": {
+    "source": "image(20261206-100629).png",
+    "image_size": [
+      775,
+      776
+    ],
+    "results": [
+      {
+        "rec_texts": [
+          "Bình chọn | Bìa sách của năm",
+          "KawabataYasunari",
+          "rp",
+          "ròn",
+          "cánh",
+          "hc",
+          "NgeytS Toheg Minh"
+        ],
+        "rec_scores": [
+          0.968,
+          1.0,
+          0.999,
+          1.0,
+          1.0,
+          1.0,
+          0.766
+        ],
+        "rec_boxes": [
+          [
+            244,
+            64,
+            527,
+            90
+          ],
+          [
+            238,
+            169,
+            551,
+            193
+          ],
+          [
+            445,
+            214,
+            522,
+            266
+          ],
+          [
+            467,
+            259,
+            542,
+            298
+          ],
+          [
+            436,
+            294,
+            531,
+            338
+          ],
+          [
+            453,
+            331,
+            533,
+            382
+          ],
+          [
+            471,
+            384,
+            552,
+            401
+          ]
+        ]
+      }
+    ],
+    "expected_title": "rp ròn cánh hc",
+    "expected_author_candidate": "Kawabata Yasunari"
+  },
+  "collection_only": {
+    "source": "image(20261206-100712).png",
+    "image_size": [
+      800,
+      1000
+    ],
+    "synthetic_geometry": true,
+    "results": [
+      {
+        "rec_texts": [
+          "BLOOM COLLECTION"
+        ],
+        "rec_scores": [
+          0.99
+        ],
+        "rec_boxes": [
+          [
+            250,
+            800,
+            550,
+            835
+          ]
+        ]
+      }
+    ],
+    "expected_title": "",
+    "expected_status": "insufficient"
+  }
+}

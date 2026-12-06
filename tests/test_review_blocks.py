@@ -1,6 +1,7 @@
 import unittest
 from metadata_extractor import extract_metadata, metadata_keywords
-from query_builder import build_queries
+from query_builder import build_query
+from serper_search import normalize_search_query
 
 
 class ReviewRegressionTest(unittest.TestCase):
@@ -24,8 +25,8 @@ class ReviewRegressionTest(unittest.TestCase):
         self.assertEqual(m['title'],'tôi thy hoa vàng trên có xanh')
         self.assertEqual(m['author'],'nguyen nht ánh')
         self.assertEqual([x['label'] for x in m['lines'] if x['index'] in (1,2)],['REVIEW','REVIEW'])
-        self.assertEqual(build_queries(m)[0],'tôi thy hoa vàng trên có xanh nguyen nht ánh sách')
-        self.assertNotIn('buôn',metadata_keywords(m)[1])
+        self.assertEqual(normalize_search_query(build_query(m)).casefold(), 'toi thy hoa vang tren co xanh nguyen nht anh sach')
+        self.assertNotIn('buôn', ' '.join(metadata_keywords(m)).casefold())
 
     def test_missing_both_quote_marks(self):
         m=extract_metadata(self.cover(False),image_size=(676,758))

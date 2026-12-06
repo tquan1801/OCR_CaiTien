@@ -1,7 +1,6 @@
 """Multiple OCR views, merged in original-image coordinates."""
 import cv2
 import numpy as np
-import re
 from keywords import strip_accents
 
 
@@ -42,7 +41,7 @@ def _pack(found):
 
 
 def recognize_cover(ocr,image_path,recovery=False,min_score=.6,limit=1400,
-                    corpus=None,stats=None):
+                    stats=None):
     """Fast: one color pass. Recovery: up to two extra targeted passes.
     Coordinates always refer to the original image. No search calls here.
     """
@@ -77,7 +76,7 @@ def recognize_cover(ocr,image_path,recovery=False,min_score=.6,limit=1400,
 
     def assess():
         from metadata_extractor import extract_metadata
-        return extract_metadata(_pack(found),corpus,min_score,(w,h),use_ner=False)
+        return extract_metadata(_pack(found),min_score=min_score,image_size=(w,h),use_ner=False)
 
     def sufficient(m):
         return bool(m['isbn'] or (m['title'] and m['author'] and m['title_score']>=.65))

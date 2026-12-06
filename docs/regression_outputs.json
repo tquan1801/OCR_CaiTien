@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "release": "2.5.2",
+  "recorded_date": "2026-12-06",
+  "scope": "Chạy lại bước chọn metadata và từ khóa trên dữ liệu chép từ ảnh chụp giao diện; không chạy OCR ảnh thật hoặc tìm kiếm trực tiếp.",
+  "validation": {
+    "module_tests": {
+      "total": 52,
+      "passed": 52,
+      "failed": 0,
+      "status": "passed"
+    },
+    "app_integration": {
+      "total": 4,
+      "passed": 4,
+      "failed": 0,
+      "status": "passed",
+      "note": "Bốn bài kiểm thử Streamlit AppTest đã đạt riêng và trong lần chạy chung 56 bài; HTTP giả lập, không chạy OCR thật."
+    },
+    "live_paddleocr_executed": false,
+    "live_serper_executed": false,
+    "paddleocr_latency_measured": false,
+    "combined_suite": {
+      "total": 56,
+      "passed": 56,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0,
+      "status": "passed"
+    }
+  },
+  "provenance": {
+    "fixture_file": "tests/fixtures/user_screenshots.json",
+    "type": "screenshot_transcription",
+    "geometry": "Tọa độ ước lượng từ ảnh chụp giao diện; riêng collection_only dùng tọa độ giả lập.",
+    "needs_original_ocr_json": true,
+    "note": "Chưa có ảnh bìa gốc và JSON OCR gốc để đánh giá chính xác việc nhận dạng và hình học. Các đầu ra giữ chữ OCR sai, không chứng minh đã sửa đúng tên sách."
+  },
+  "cases": [
+    {
+      "fixture": "oversized_heading",
+      "source_screenshot": "image(20261206-100540).png",
+      "approximate_geometry": true,
+      "synthetic_geometry": false,
+      "limitations": "Dòng nhà xuất bản hiện trong bảng OCR nhưng không có ô chữ nhìn thấy trong hình; dòng này không được đưa vào bộ tọa độ ước lượng.",
+      "output": {
+        "title": "tiếng th dài qua rằng kim tuác",
+        "author": "",
+        "author_candidate": "HOANHTHAI",
+        "status": "needs_review",
+        "can_search": true,
+        "keywords": [
+          "tiếng th dài qua rằng kim tuác",
+          "HOANHTHAI"
+        ],
+        "warnings": [
+          "Dòng chữ phía trên có thể là tên tác giả; chưa đủ căn cứ xác nhận."
+        ]
+      }
+    },
+    {
+      "fixture": "short_stacked_title",
+      "source_screenshot": "image(20261206-100629).png",
+      "approximate_geometry": true,
+      "synthetic_geometry": false,
+      "limitations": "Giữ nguyên các mảnh rp, ròn, cánh, hc. Chỉ thêm khoảng trắng tại ranh giới chữ hoa trong KawabataYasunari; chưa xác nhận tác giả.",
+      "output": {
+        "title": "rp ròn cánh hc",
+        "author": "",
+        "author_candidate": "Kawabata Yasunari",
+        "status": "needs_review",
+        "can_search": true,
+        "keywords": [
+          "rp ròn cánh hc",
+          "Kawabata Yasunari"
+        ],
+        "warnings": [
+          "Dòng chữ phía trên có thể là tên tác giả; chưa đủ căn cứ xác nhận.",
+          "Tên sách chứa mảnh chữ OCR chưa rõ. Hệ thống giữ nguyên chữ đã đọc, không tự sửa chính tả."
+        ]
+      }
+    },
+    {
+      "fixture": "collection_only",
+      "source_screenshot": "image(20261206-100712).png",
+      "approximate_geometry": false,
+      "synthetic_geometry": true,
+      "limitations": "Ảnh chỉ cho thấy phần cuối ảnh và ô tên sách dự đoán BLOOM COLLECTION. Đầu vào một dòng cùng tọa độ đều giả lập; chưa đại diện toàn bộ bìa.",
+      "output": {
+        "title": "",
+        "author": "",
+        "author_candidate": "",
+        "status": "insufficient",
+        "can_search": false,
+        "keywords": [],
+        "warnings": [
+          "Chỉ nhận diện được dòng có thể là tên bộ sưu tập. Hãy kiểm tra ảnh bìa hoặc nhập tên sách."
+        ]
+      }
+    }
+  ]
+}
